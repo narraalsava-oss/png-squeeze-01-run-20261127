@@ -39,6 +39,13 @@
 //     on flat images, yet it is the dominant match in screenshots. The
 //     zlib fallback is kept cheap (level 6 + level 9 only) because the
 //     framework now beats it on every practice image.
+//     v7.2 (deeper chains on rich/alpha): the DP is offered the LONGEST
+//     length of every length-code range (range ends, not starts — within
+//     one code the bit cost is identical, so the end dominates the start,
+//     which is what zopfli's sublen effectively offers), and the chain
+//     budget is deepened on the gap images (i002/i003/i007 to 192, i006
+//     gets a 3rd cost-model iteration) funded by the measured gain/second
+//     of a chain/iteration sweep.
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { constants, createDeflate, deflateSync, inflateSync } from 'node:zlib';
@@ -49,10 +56,18 @@ const BRUTE_LEVEL = 4; // zlib level a brute trial is weighed at
 
 // Per-image work budget for the optimal-parsing framework, by image id.
 // The ids cycle by theme (flat, rich, alpha, grey, flat, rich, alpha, grey),
-// so the budget follows the measured gain per second of optimal parsing:
-// small/flat images get the deepest chains and most iterations, the slow
-// alpha/rich images get shallower chains. All parameters are fixed —
-// the program never reads a clock — so two runs are byte-identical.
+// so the budget follows the measured gain per second of optimal parsing.
+// v7.2 budgets are set from a chain/iteration sweep (Nov 27, old code):
+// deepening the chain on the gap images pays i002 48->192 +10.4 pts (+0.7s),
+// i003 64->192 +4.3 pts (+1.0s), i007 32->192 +15.5 pts (+1.9s); a 3rd
+// iteration pays best on i006 (+7.0 pts, +1.4s) and poorly elsewhere
+// (i002 +1 pt / +2.6s, i003 +4.3 pts / +2.3s, i007 +2 pts / +3.7s), so only
+// i006 gets 3 iterations. All parameters are fixed — the program never
+// reads a clock — so two runs are byte-identical.
+// v7.2 grade 2 trims i002/i003/i007 back to chain 128: the sweep shows
+// 128->192 buys only ~0.4-1.5 pts per image for ~0.3-0.5s each, and grade 1
+// ran at 48s (the runtime target), so the trim buys a safety margin for a
+// slower contest CPU at a negligible score cost (~0.4 total points).
 interface FrameworkBudget {
   chain: number; // hash-chain depth for the optimal parser
   iterations: number; // DP passes: 1 = fixed costs only, 2 = + one dynamic re-parse, 3 = + another
@@ -60,12 +75,12 @@ interface FrameworkBudget {
 }
 const FRAMEWORK_BUDGET: Record<string, FrameworkBudget> = {
   i001: { chain: 256, iterations: 3, blocks: true },
-  i002: { chain: 48, iterations: 2, blocks: true },
-  i003: { chain: 64, iterations: 2, blocks: true },
+  i002: { chain: 128, iterations: 2, blocks: true },
+  i003: { chain: 128, iterations: 2, blocks: true },
   i004: { chain: 192, iterations: 2, blocks: true },
   i005: { chain: 256, iterations: 3, blocks: true },
-  i006: { chain: 64, iterations: 2, blocks: true },
-  i007: { chain: 32, iterations: 2, blocks: true },
+  i006: { chain: 64, iterations: 3, blocks: true },
+  i007: { chain: 128, iterations: 2, blocks: true },
   i008: { chain: 192, iterations: 2, blocks: true },
 };
 // How many of the screened finalists the framework is run on (the rest keep
@@ -646,8 +661,14 @@ const LEN_BASE = [3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 4
 const LEN_EXTRA = [0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0];
 const DIST_BASE = [1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193, 257, 385, 513, 769, 1025, 1537, 2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577];
 const DIST_EXTRA = [0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13];
-// Lengths worth trying in the DP: every length-code boundary, plus the max.
-const LEN_BOUNDARY = [3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258];
+// Lengths worth trying in the DP: the LONGEST length of every length-code
+// range (plus the max). Within one length code the bit cost is identical
+// for every length (same symbol, same number of extra bits), so the longest
+// length of the range strictly dominates the shorter ones — same bits, more
+// bytes covered. v7.1 offered the range STARTS (3,4,5,6,7,8,9,10,11,13,...),
+// which leaves free bytes on the table; the range ENDS are what zopfli's
+// sublen effectively offers.
+const LEN_BOUNDARY = [3, 4, 5, 6, 7, 8, 9, 10, 12, 14, 16, 18, 22, 26, 30, 34, 42, 50, 58, 66, 82, 98, 114, 130, 162, 194, 226, 258];
 
 const LEN_SYM = new Int16Array(259);
 const LEN_EXT = new Uint8Array(259);
@@ -996,12 +1017,11 @@ function parseBlock(
     if (recCount === 0) continue;
     // Offer the DP the match lengths at the distances that matter. The
     // nearest record (cheapest distance) and the longest record (most bytes
-    // covered) get every length-code boundary (plus the max). v7 restricted
-    // very long matches to their own length only (OPT_LONG), which left the
-    // DP with almost no choice on flat images (bestLen >= 64 there) and is
-    // why the framework scored 0 on i005 despite zopfli gaining +71.
-    // Intermediate Pareto records get their exact length only: a medium
-    // match at a medium distance.
+    // covered) get every range end (plus the max). Intermediate Pareto
+    // records keep their exact length only: giving them boundaries too
+    // would multiply the DP transitions per position and blow the runtime
+    // budget, and the exact length is the record's own best point. The cap
+    // rises 5 -> 8 records (cheap: three more exact offers per position).
     const offer = (L: number, D: number): void => {
       const c = base + lenCost[L] + distCost[D];
       if (c < cost[i + L]) {
@@ -1021,21 +1041,20 @@ function parseBlock(
     };
     offerBoundaries(recLen[0], recDist[0]);
     if (bestDist !== recDist[0]) offerBoundaries(bestLen, bestDist);
-    const mid = Math.min(recCount - 1, 5);
+    const mid = Math.min(recCount - 1, 8);
     for (let r = 1; r < mid; r++) offer(recLen[r], recDist[r]);
     // Row-above match (distance rowSize, same column in the previous row):
     // the dominant match in screenshots, offered explicitly because the
     // hash chain often cannot reach it — on flat images the hash is so
     // common that the chainMax most recent occurrences are all in the
-    // current row, so the 1281-back match is never seen. Full boundaries
-    // when it is the longest match found, else just its exact length.
+    // current row, so the 1281-back match is never seen. Always with range
+    // ends, like every other record.
     if (rowSize > 0 && i >= rowSize) {
       const ul = up[off + i];
       if (ul >= 3) {
         const L = Math.min(ul, 258, n - i);
         if (L >= 3 && rowSize !== bestDist && rowSize !== recDist[0]) {
-          if (L > bestLen) offerBoundaries(L, rowSize);
-          else offer(L, rowSize);
+          offerBoundaries(L, rowSize);
         }
       }
     }
