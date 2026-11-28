@@ -4,8 +4,8 @@
 // Reads MAKEFUN_INPUT_DIR/<id>/image.png and writes
 // MAKEFUN_OUTPUT_DIR/<id>/image.png for i001..i008.
 //
-// Method, in short (v7.1 — unified optimal-parsing framework, one bit-cost
-// model, deeper parser):
+// Method, in short (v8 — Viterbi band-filter over the v7.2 unified
+// optimal-parsing framework, one bit-cost model, deeper parser):
 //  1. Decode the input PNG to RGBA with a small decoder of our own.
 //  2. Analyse the pixels: opaque? grey? how many distinct colours (cap 257)?
 //  3. Try every colour form that can hold the pixels exactly:
@@ -16,6 +16,15 @@
 //     row, and brute force (every filter weighed by a small deflate run over
 //     the 32 KiB of filtered data written before the row). Brute force is
 //     skipped for palette forms (it hurts palette data and costs screen time).
+//     v8: the channel form also tries a Viterbi band-filter plan on
+//     i002/i003/i007 (a dynamic program over rows x filter states
+//     whose row cost is the incremental zlib-6 size of the two-row window,
+//     so vertical matches are priced into the per-row filter choice — the
+//     screen's per-row picks are blind to them). The Viterbi raw must win
+//     the level-6 screen to reach the framework; i004/i008 keep the v5
+//     winner (Viterbi loses there under zopfli-1), i006 keeps it too
+//     (its Viterbi raw never wins the screen), and the palette images
+//     keep filter None.
 //  5. Weigh every candidate with zlib level 6 plus its PLTE/tRNS overhead and
 //     keep the three smallest.
 //  6. Re-compress the finalists at level 9 (plain, filtered strategy, and
@@ -46,11 +55,29 @@
 //     budget is deepened on the gap images (i002/i003/i007 to 192, i006
 //     gets a 3rd cost-model iteration) funded by the measured gain/second
 //     of a chain/iteration sweep.
+//     v8 (Viterbi band-filter): the channel form on i002/i003/i007
+//     also tries a Viterbi filter plan — a DP over 720 rows x 5 filter
+//     states, row cost = incremental zlib-6 size of the 2-row window
+//     (row r-1 + row r) so vertical matches are priced in; deterministic,
+//     ~2.7 s per image. Measured under zopfli-1 (Phase 1): Viterbi wins
+//     i002 +43.4, i003 +25.8, i006 +7.8, i007 +6.3 points vs the v5
+//     winner raw, and loses i004/i008 (kept on the winner raw). i006 is
+//     dropped in grade 2: its Viterbi raw never wins the level-6 screen,
+//     so the DP time there buys nothing. A level-4 DP cost model was
+//     tried in grade 3 and reverted: it lost 2,138 points (level 4 ranks
+//     filter choices differently). The v7.2 parser, block splitting,
+//     budgets and zlib fallback are unchanged; only the filter model
+//     is new.
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { constants, createDeflate, deflateSync, inflateSync } from 'node:zlib';
 
 const IDS = ['i001', 'i002', 'i003', 'i004', 'i005', 'i006', 'i007', 'i008'];
+// Images whose channel form also tries the Viterbi band-filter plan (v8):
+// Viterbi wins i002/i003/i007 under zopfli-1. i006 is out (v8 grade 2):
+// its Viterbi raw never wins the level-6 screen (the zopfli-1 margin over
+// brute is only +2.3 points), so the DP time there buys nothing.
+const VITERBI_IDS = new Set(['i002', 'i003', 'i007']);
 const BRUTE_CONTEXT = 32768; // bytes of filtered data a brute trial looks back over
 const BRUTE_LEVEL = 4; // zlib level a brute trial is weighed at
 
@@ -353,7 +380,7 @@ interface Form {
   samples: Uint8Array;
   plte: Uint8Array | null;
   trns: Uint8Array | null;
-  filters: Array<number | 'minsum' | 'pairs' | 'brute'>;
+  filters: Array<number | 'minsum' | 'pairs' | 'brute' | 'viterbi'>;
 }
 
 const luminanceOf = (c: Colour) => 299 * c.rgba[0] + 587 * c.rgba[1] + 114 * c.rgba[2];
@@ -418,7 +445,7 @@ function channelSamples(rgba: Uint8Array, ct: number): Uint8Array {
 }
 
 // Every form that can hold this image exactly, in screening order.
-function formsOf(rgba: Uint8Array): Form[] {
+function formsOf(rgba: Uint8Array, id: string): Form[] {
   const { opaque, grey, colours } = analyse(rgba);
   const forms: Form[] = [];
   if (colours !== null) {
@@ -445,7 +472,14 @@ function formsOf(rgba: Uint8Array): Form[] {
     samples: channelSamples(rgba, ct),
     plte: null,
     trns,
-    filters: [0, 1, 2, 4, 'minsum', 'pairs', 'brute'],
+    filters: VITERBI_IDS.has(id)
+      // No 'brute' on Viterbi images (v8 grade 2): the Viterbi plan
+      // dominates the greedy brute pick (it prices the same rows with
+      // the row above in view), and brute is the screen's expensive
+      // choice — dropping it both lets Viterbi win the screen on i006
+      // (where brute beat it by a hair at level 6) and buys runtime.
+      ? [0, 1, 2, 4, 'minsum', 'pairs', 'viterbi']
+      : [0, 1, 2, 4, 'minsum', 'pairs', 'brute'],
   });
   return forms;
 }
@@ -496,7 +530,85 @@ function distinctPairs(row: Uint8Array, seen: Uint32Array, stamp: number): numbe
   return n;
 }
 
-type FilterChoice = number | 'minsum' | 'pairs' | 'brute';
+type FilterChoice = number | 'minsum' | 'pairs' | 'brute' | 'viterbi';
+
+// Viterbi band-filter (v8), written fresh for this program: a whole-image
+// filter choice by dynamic programming over rows x filter states. The cost
+// of row r under filter f after row r-1 under filter g is the incremental
+// zlib-6 size of the two-row window (row g of r-1 + row f of r) minus the
+// single-row size of row g of r-1, so vertical matches (Up/Paeth reaching
+// into the row above) are priced into the choice — the screen's per-row
+// picks weigh each row alone and are blind to them. Level 6 for the DP's
+// costs (grade 3 tried level 4: it ranks filter choices differently and
+// lost 2,138 points, so level 6 stays — the DP must price rows the way
+// the screen does). Backpointers per row, backtracked into the filter
+// choice per row, then assembled into `raw`. Deterministic: fixed level,
+// no clock, no randomness. The 2-row window buffer is reused, never
+// reallocated in the loop.
+function viterbiFilter(
+  samples: Uint8Array,
+  width: number,
+  height: number,
+  bpp: number,
+  raw: Uint8Array,
+): Uint8Array {
+  const stride = width * bpp;
+  const rl = stride + 1;
+  // The five filtered raws, one per filter (filter byte + filtered row).
+  const rows: Uint8Array[] = [];
+  for (let f = 0; f < 5; f++) {
+    const buf = new Uint8Array(height * rl);
+    for (let y = 0; y < height; y++) {
+      const cur = samples.subarray(y * stride, (y + 1) * stride);
+      const prev = y === 0 ? null : samples.subarray((y - 1) * stride, y * stride);
+      buf[y * rl] = f;
+      filterRowInto(f, cur, prev, bpp, buf.subarray(y * rl + 1, (y + 1) * rl));
+    }
+    rows.push(buf);
+  }
+  const zlen = (buf: Uint8Array): number => deflateSync(buf, { level: 6, memLevel: 8 }).length;
+  // single[f][r]: zlib-6 size of row r alone under filter f.
+  const single: number[][] = [];
+  for (let f = 0; f < 5; f++) {
+    const arr = new Array<number>(height);
+    for (let r = 0; r < height; r++) arr[r] = zlen(rows[f].subarray(r * rl, (r + 1) * rl));
+    single.push(arr);
+  }
+  // DP over rows, state = filter of the current row. dp[f] = min cost up to
+  // the current row ending with filter f; back[r][f] = previous filter.
+  let dp = single.map((s) => s[0]);
+  const back: Uint8Array[] = [];
+  const win = new Uint8Array(2 * rl);
+  for (let r = 1; r < height; r++) {
+    const ndp = [Infinity, Infinity, Infinity, Infinity, Infinity];
+    const brow = new Uint8Array(5);
+    for (let f = 0; f < 5; f++) {
+      for (let g = 0; g < 5; g++) {
+        win.set(rows[g].subarray((r - 1) * rl, r * rl), 0);
+        win.set(rows[f].subarray(r * rl, (r + 1) * rl), rl);
+        const c = zlen(win) - single[g][r - 1];
+        const tot = dp[g] + c;
+        if (tot < ndp[f]) {
+          ndp[f] = tot;
+          brow[f] = g;
+        }
+      }
+    }
+    back.push(brow);
+    dp = ndp;
+  }
+  // Backtrack.
+  let bestF = 0;
+  for (let f = 1; f < 5; f++) if (dp[f] < dp[bestF]) bestF = f;
+  const choice = new Uint8Array(height);
+  choice[height - 1] = bestF;
+  for (let r = height - 1; r >= 1; r--) {
+    bestF = back[r - 1][bestF];
+    choice[r - 1] = bestF;
+  }
+  for (let r = 0; r < height; r++) raw.set(rows[choice[r]].subarray(r * rl, (r + 1) * rl), r * rl);
+  return raw;
+}
 
 // Filter every row of `samples` by `choice` into `raw` (each row behind its
 // filter byte). For 'brute', each row tries all five filters and keeps the one
@@ -511,6 +623,9 @@ function filterSamples(
   raw: Uint8Array,
 ): Uint8Array {
   const stride = width * bpp;
+  // 'viterbi' needs the whole image at once (the DP runs over all rows),
+  // so it is its own branch before the per-row loop.
+  if (choice === 'viterbi') return viterbiFilter(samples, width, height, bpp, raw);
   const trials: Uint8Array[] = [];
   for (let t = 0; t < 5; t++) {
     const row = new Uint8Array(stride + 1);
@@ -567,10 +682,10 @@ const overheadOf = (form: Form) =>
 
 // Screen every form x filter choice at zlib level 6; return the candidates
 // sorted smallest first.
-function screenCandidates(rgba: Uint8Array, width: number, height: number): Candidate[] {
+function screenCandidates(rgba: Uint8Array, width: number, height: number, id: string): Candidate[] {
   const found: Candidate[] = [];
   let spare: Uint8Array | null = null;
-  for (const form of formsOf(rgba)) {
+  for (const form of formsOf(rgba, id)) {
     const size = height * (width * form.bpp + 1);
     const extra = overheadOf(form);
     for (const choice of form.filters) {
@@ -1514,7 +1629,7 @@ function deflateFramework(
 // ---------------------------------------------------------------- encode one
 async function encodeImage(rgba: Uint8Array, width: number, height: number, id: string): Promise<Buffer> {
   const budget = FRAMEWORK_BUDGET[id] ?? { chain: 128, iterations: 2, blocks: true };
-  const finalists = screenCandidates(rgba, width, height);
+  const finalists = screenCandidates(rgba, width, height, id);
   let bestPng: Buffer | null = null;
   let bestBytes = Infinity;
   for (let fi = 0; fi < finalists.length; fi++) {
